@@ -1,6 +1,10 @@
 """Update public daily closing prices; never upload personal holdings."""
 import json
 import math
+import io
+import re
+from urllib.request import Request, urlopen
+import pandas as pd
 import sys
 import time
 from datetime import datetime, timedelta
@@ -65,6 +69,33 @@ def fallback(code):
             rows[day.isoformat()] = round(float(price), 2)
     return rows
 
+def japan_history(code):
+    # Japanese Yahoo Finance daily history, independent of the chart API.
+    url = "https://finance.yahoo.co.jp/quote/" + code + ".T/history"
+    req = Request(url, headers={"User-Agent": "stock-tracker/1.0", "Accept": "text/html"})
+    with urlopen(req, timeout=20) as response:
+        html = response.read().decode("utf-8")
+    for table in pd.read_html(io.StringIO(html)):
+        table.columns = [str(c[-1] if isinstance(c, tuple) else c).strip() for c in table.columns]
+        if "日付" not in table.columns or "終値" not in table.columns:
+            continue
+        rows = {}
+        for raw_day, raw_price in zip(table["日付"], table["終値"]):
+            try:
+                date_text = str(raw_day).strip()
+                match = re.search(r"(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})", date_text)
+                if not match:
+                    continue
+                day = datetime(*map(int, match.groups())).date()
+                price = float(str(raw_price).replace(",", "").strip())
+                if valid(day, price):
+                    rows[day.isoformat()] = round(price, 2)
+            except (ValueError, TypeError):
+                continue
+        if rows:
+            return rows
+    raise RuntimeError("No Japanese daily-history table")
+
 all_prices = []
 for code in codes:
     prices = {}
@@ -83,6 +114,12 @@ for code in codes:
             prices = {**other, **prices}
         except Exception as exc:
             print(code, "fallback", type(exc).__name__, str(exc)[:200])
+    if not prices or max(prices) < target.isoformat():
+        try:
+            other = japan_history(code)
+            prices = {**other, **prices}
+        except Exception as exc:
+            print(code, "Japan history", type(exc).__name__, str(exc)[:200])
     if not prices:
         raise RuntimeError(f"No valid daily closes for {code}")
     print(code, "latest:", max(prices))
@@ -102,5 +139,5 @@ if new != data["history"]:
     temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temp.replace(path)
 print("Latest common date:", max(common), "Stored:", new[-1]["date"])
-if max(common) < target.isoformat():
-    print("::warning::Latest weekday not available (exchange holiday or delayed source); previous prices retained.")
+if new[-1]["date"] < target.isoformat():
+    raise RuntimeError("Latest weekday close missing (possibly exchange holiday); retained stored data. Not counted as successful update.")
