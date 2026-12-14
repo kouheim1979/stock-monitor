@@ -1,40 +1,106 @@
-import json, math, time
+"""Update public daily closing prices; never upload personal holdings."""
+import json
+import math
+import sys
+import time
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 from pathlib import Path
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+
 import yfinance as yf
 
-path = Path("stock-tracker/quotes.json")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from stock_monitor.jina_history import _jina_json_candidates, YAHOO_CHART_URLS
+
+path = ROOT / "stock-tracker" / "quotes.json"
 data = json.loads(path.read_text(encoding="utf-8"))
 codes = ["6503", "8267", "4816", "7867"]
-now = datetime.now(ZoneInfo("Asia/Tokyo"))
+if data["codes"] != codes:
+    raise ValueError("Unexpected stock order")
+tz = ZoneInfo("Asia/Tokyo")
+now = datetime.now(tz)
+first = min(r["date"] for r in data["history"])
 last = max(r["date"] for r in data["history"])
-start = (datetime.fromisoformat(last).date() - timedelta(days=7)).isoformat()
-end = (now.date() + timedelta(days=1)).isoformat()
+start = datetime.fromisoformat(first).date()
+end = now.date() + timedelta(days=1)
+target = now.date() if now.hour >= 16 else now.date() - timedelta(days=1)
+while target.weekday() >= 5:
+    target -= timedelta(days=1)
+
+def valid(day, price):
+    return (
+        price is not None and math.isfinite(float(price)) and float(price) > 0
+        and start <= day <= now.date() and day.weekday() < 5
+        and (day < now.date() or now.hour >= 16)
+    )
+
+def direct(code):
+    hist = yf.Ticker(code + ".T").history(
+        start=start.isoformat(), end=end.isoformat(), interval="1d",
+        auto_adjust=False, actions=False, timeout=20, raise_errors=True,
+    )
+    return {d.date().isoformat(): round(float(p), 2)
+            for d, p in hist["Close"].items() if valid(d.date(), p)}
+
+def fallback(code):
+    params = urlencode({
+        "period1": int(datetime.combine(start, datetime.min.time(), tz).timestamp()),
+        "period2": int(datetime.combine(end, datetime.min.time(), tz).timestamp()),
+        "interval": "1d", "includeAdjustedClose": "false",
+    })
+    payload = _jina_json_candidates([
+        base.format(symbol=code + ".T") + "?" + params
+        for base in YAHOO_CHART_URLS
+    ])
+    result = payload["chart"]["result"][0]
+    if result["meta"]["symbol"] != code + ".T":
+        raise ValueError("Unexpected symbol")
+    prices = result["indicators"]["quote"][0]["close"]
+    rows = {}
+    for stamp, price in zip(result["timestamp"], prices):
+        day = datetime.fromtimestamp(stamp, tz).date()
+        if valid(day, price):
+            rows[day.isoformat()] = round(float(price), 2)
+    return rows
+
 all_prices = []
 for code in codes:
     prices = {}
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            hist = yf.Ticker(code + ".T").history(start=start, end=end, interval="1d", auto_adjust=False, actions=False, timeout=20)
-            prices = {d.date().isoformat(): round(float(p), 2) for d, p in hist["Close"].items() if math.isfinite(float(p)) and float(p)>0 and d.weekday()<5 and (d.date()<now.date() or (d.date()==now.date() and now.hour>=16))}
-            if prices:
+            prices.update(direct(code))
+            if prices and max(prices) >= target.isoformat():
                 break
         except Exception as exc:
-            print(code, type(exc).__name__, str(exc)[:200])
-        time.sleep(5*(attempt+1))
+            print(code, "direct", type(exc).__name__, str(exc)[:200])
+        if attempt == 0:
+            time.sleep(3)
+    if not prices or max(prices) < target.isoformat():
+        try:
+            other = fallback(code)
+            prices = {**other, **prices}
+        except Exception as exc:
+            print(code, "fallback", type(exc).__name__, str(exc)[:200])
     if not prices:
-        raise RuntimeError(f"No valid data for {code}")
+        raise RuntimeError(f"No valid daily closes for {code}")
+    print(code, "latest:", max(prices))
     all_prices.append(prices)
+
 common = set.intersection(*(set(p) for p in all_prices))
 if not common:
     raise RuntimeError("No common trading dates")
 merged = {r["date"]: r for r in data["history"]}
-for date in sorted(common):
-    if date > last:
-        merged[date] = {"date":date,"p":[p[date] for p in all_prices]}
+for day in sorted(common):
+    if day not in merged:
+        merged[day] = {"date": day, "p": [p[day] for p in all_prices]}
 new = [merged[d] for d in sorted(merged)]
 if new != data["history"]:
-    data.update(history=new, source="Yahoo Finance via yfinance (daily close)", updated_at=now.isoformat())
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2)+"\n",encoding="utf-8")
+    data.update(history=new, source="Yahoo Finance daily close (yfinance / Chart fallback)", updated_at=now.isoformat())
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
 print("Latest common date:", max(common), "Stored:", new[-1]["date"])
+if max(common) < target.isoformat():
+    print("::warning::Latest weekday not available (exchange holiday or delayed source); previous prices retained.")
