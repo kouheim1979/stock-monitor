@@ -1,10 +1,9 @@
 """Update public daily closing prices; never upload personal holdings."""
 import json
 import math
-import io
 import re
 from urllib.request import Request, urlopen
-import pandas as pd
+from html.parser import HTMLParser
 import sys
 import time
 from datetime import datetime, timedelta
@@ -69,25 +68,65 @@ def fallback(code):
             rows[day.isoformat()] = round(float(price), 2)
     return rows
 
+class HistoryTable(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables = []
+        self.depth = 0
+        self.table = []
+        self.row = None
+        self.cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.depth += 1
+            if self.depth == 1:
+                self.table = []
+        elif self.depth == 1 and tag == "tr":
+            self.row = []
+        elif self.depth == 1 and tag in ("td", "th") and self.row is not None:
+            self.cell = []
+
+    def handle_data(self, data):
+        if self.depth == 1 and self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        if self.depth == 1 and tag in ("td", "th") and self.cell is not None:
+            self.row.append("".join(self.cell).strip())
+            self.cell = None
+        elif self.depth == 1 and tag == "tr" and self.row is not None:
+            self.table.append(self.row)
+            self.row = None
+        elif tag == "table" and self.depth:
+            if self.depth == 1:
+                self.tables.append(self.table)
+            self.depth -= 1
+
+
 def japan_history(code):
     # Japanese Yahoo Finance daily history, independent of the chart API.
     url = "https://finance.yahoo.co.jp/quote/" + code + ".T/history"
     req = Request(url, headers={"User-Agent": "stock-tracker/1.0", "Accept": "text/html"})
     with urlopen(req, timeout=20) as response:
         html = response.read().decode("utf-8")
-    for table in pd.read_html(io.StringIO(html)):
-        table.columns = [str(c[-1] if isinstance(c, tuple) else c).strip() for c in table.columns]
-        if "日付" not in table.columns or "終値" not in table.columns:
-            continue
+    parser = HistoryTable()
+    parser.feed(html)
+    for table in parser.tables:
+        indices = None
         rows = {}
-        for raw_day, raw_price in zip(table["日付"], table["終値"]):
+        for row in table:
+            if "日付" in row and "終値" in row:
+                indices = row.index("日付"), row.index("終値")
+                continue
+            if indices is None or len(row) <= max(indices):
+                continue
             try:
-                date_text = str(raw_day).strip()
-                match = re.search(r"(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})", date_text)
+                match = re.search(r"(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})", row[indices[0]])
                 if not match:
                     continue
                 day = datetime(*map(int, match.groups())).date()
-                price = float(str(raw_price).replace(",", "").strip())
+                price = float(row[indices[1]].replace(",", "").strip())
                 if valid(day, price):
                     rows[day.isoformat()] = round(price, 2)
             except (ValueError, TypeError):
