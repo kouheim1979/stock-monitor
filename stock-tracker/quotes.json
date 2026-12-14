@@ -266,8 +266,17 @@
         3335,
         5449
       ]
+    },
+    {
+      "date": "2026-12-14",
+      "p": [
+        4785,
+        1187,
+        3380,
+        5587
+      ]
     }
   ],
-  "source": "既存の登録済み終値",
-  "updated_at": null
+  "source": "2026-12-14: StockWeather, Minkabu, Investing.com, Kabutan (verified manually)",
+  "updated_at": "2026-12-15T06:12:00+09:00"
 }
