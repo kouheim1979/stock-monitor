@@ -275,8 +275,17 @@
         3380,
         5587
       ]
+    },
+    {
+      "date": "2026-12-15",
+      "p": [
+        4858.0,
+        1171.5,
+        3450.0,
+        5559.0
+      ]
     }
   ],
-  "source": "2026-12-14: StockWeather, Minkabu, Investing.com, Kabutan (verified manually)",
-  "updated_at": "2026-12-15T06:12:00+09:00"
+  "source": "Yahoo Finance daily close (yfinance / Chart fallback)",
+  "updated_at": "2026-12-15T19:05:18.315385+09:00"
 }
